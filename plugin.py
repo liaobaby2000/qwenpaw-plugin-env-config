@@ -5,7 +5,19 @@ QwenPaw Environment Config Plugin — Backend
 Manages shell/python scripts & schemes (collections of scripts) for
 one-click environment configuration in Docker QwenPaw deployments.
 
-Data is persisted under ~/.qwenpaw/env-config/ (volume-mapped).
+QwenPaw 2.x plugin (public SDK, PawApp app type):
+  * Registers REST endpoints through ``PawApp`` (``qwenpaw.plugins.apps``).
+    PawApp routes mount under ``/api/<app_id>``, so with
+    ``app_id="env-config"`` the endpoints stay at ``/api/env-config/*`` —
+    identical to the 1.x layout, and the bundled console frontend
+    (``dist/index.js``) keeps working without any change.
+  * Activates under ``python -m qwenpaw.plugins.check --runtime``
+    (PluginTestHost), i.e. the official 2.x SDK runtime validation.
+
+User data lives next to the installed plugin directory in
+``<plugins-dir>/env-config-userdata/`` (persistent with the ``/app/working``
+volume across container / QwenPaw upgrades).  Legacy data from
+``~/.qwenpaw/env-config/`` is migrated automatically on first load.
 """
 
 from __future__ import annotations
@@ -20,8 +32,16 @@ import tempfile
 from pathlib import Path
 from typing import AsyncGenerator, Optional
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+
+from qwenpaw.plugins import PluginContext
+from qwenpaw.plugins.apps import (
+    AppContext,
+    HttpRequest,
+    HttpResponse,
+    PawApp,
+    StreamingResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,11 +53,8 @@ LEGACY_DATA_DIR = Path.home() / ".qwenpaw" / "env-config"
 DATA_DIR = PLUGIN_DIR / "data"
 SCHEMES_DIR = DATA_DIR / "schemes"
 SCRIPTS_DIR = DATA_DIR / "scripts"
-USER_SCHEMES_DIR = Path(__file__).parent.resolve().parent.resolve() / "env-config-userdata/schemes"
-USER_SCRIPTS_DIR = Path(__file__).parent.resolve().parent.resolve() / "env-config-userdata/scripts"
-
-
-router = APIRouter(tags=["env-config"])
+USER_SCHEMES_DIR = PLUGIN_DIR.parent / "env-config-userdata/schemes"
+USER_SCRIPTS_DIR = PLUGIN_DIR.parent / "env-config-userdata/scripts"
 
 # ── Data models ───────────────────────────────────────────────────────────
 
@@ -104,6 +121,22 @@ def _ensure_dirs():
 _ensure_dirs()
 
 
+def _coerce_script_payload(data: dict) -> Script:
+    """Build a Script from a JSON payload, coercing params like _load does."""
+    data = dict(data)
+    params: dict[str, ScriptParam] = {}
+    for k, v in data.get("params", {}).items():
+        if isinstance(v, dict):
+            v = dict(v)
+            v["default"] = str(v.get("default", ""))
+            params[k] = ScriptParam(**v)
+        else:
+            params[k] = ScriptParam()
+    data["params"] = params
+    data["readonly"] = data.get("readonly", False)
+    return Script(**data)
+
+
 def _load_scripts_from_dir(directory: Path) -> list[Script]:
     scripts = []
     if not directory.is_dir():
@@ -112,17 +145,7 @@ def _load_scripts_from_dir(directory: Path) -> list[Script]:
         if f.suffix == ".json":
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
-                data["readonly"] = data.get("readonly", False)
-                # Coerce params - ensure default is string
-                params = {}
-                for k, v in data.get("params", {}).items():
-                    if isinstance(v, dict):
-                        v["default"] = str(v.get("default", ""))
-                        params[k] = ScriptParam(**v)
-                    else:
-                        params[k] = ScriptParam()
-                data["params"] = params
-                scripts.append(Script(**data))
+                scripts.append(_coerce_script_payload(data))
             except Exception as e:
                 logger.warning("Failed to load script %s: %s", f, e)
     return scripts
@@ -278,92 +301,104 @@ async def _execute_scheme(scheme_id: str, params: dict[str, str], step_params: O
     yield {"type": "complete"}
 
 
-# ── API Endpoints ─────────────────────────────────────────────────────────
+# ── PawApp route handlers (AppContext, HttpRequest) ───────────────────────
 
 
-@router.get("/scripts", summary="List all scripts")
-def list_scripts():
-    return _load_all_scripts()
+def _detail(status: int, message: str) -> HttpResponse:
+    return HttpResponse({"detail": message}, status=status)
 
 
-@router.get("/scripts/{script_id}", summary="Get script detail")
-def get_script(script_id: str):
-    script = _find_script(script_id)
+async def handle_list_scripts(ctx: AppContext, req: HttpRequest):
+    return [s.model_dump(mode="json") for s in _load_all_scripts()]
+
+
+async def handle_get_script(ctx: AppContext, req: HttpRequest):
+    script = _find_script(req.path_params["script_id"])
     if not script:
-        raise HTTPException(404, f"Script '{script_id}' not found")
-    return script
+        return _detail(404, f"Script '{req.path_params['script_id']}' not found")
+    return script.model_dump(mode="json")
 
 
-@router.post("/scripts", summary="Create a user script")
-def create_script(script: Script):
+async def handle_create_script(ctx: AppContext, req: HttpRequest):
+    try:
+        script = _coerce_script_payload(req.json())
+    except (ValidationError, TypeError) as exc:
+        return _detail(422, f"Invalid script payload: {exc}")
     if script.readonly:
-        raise HTTPException(400, "Cannot create a read-only script")
+        return _detail(400, "Cannot create a read-only script")
     _save_user_script(script)
     return {"status": "ok", "id": script.id, "params_count": len(script.params), "params_keys": list(script.params.keys())}
 
 
-@router.put("/scripts/{script_id}", summary="Update a user script")
-def update_script(script_id: str, script: Script):
+async def handle_update_script(ctx: AppContext, req: HttpRequest):
+    script_id = req.path_params["script_id"]
+    try:
+        script = _coerce_script_payload(req.json())
+    except (ValidationError, TypeError) as exc:
+        return _detail(422, f"Invalid script payload: {exc}")
     if script.id != script_id:
-        raise HTTPException(400, "ID mismatch")
+        return _detail(400, "ID mismatch")
     path = USER_SCRIPTS_DIR / f"{script_id}.json"
     if not path.exists():
-        raise HTTPException(404, f"Script '{script_id}' not found or is read-only")
+        return _detail(404, f"Script '{script_id}' not found or is read-only")
     _save_user_script(script)
     return {"status": "updated", "id": script.id}
 
 
-@router.delete("/scripts/{script_id}", summary="Delete a user script")
-def delete_script_endpoint(script_id: str):
+async def handle_delete_script(ctx: AppContext, req: HttpRequest):
+    script_id = req.path_params["script_id"]
     if not _delete_user_script(script_id):
-        raise HTTPException(404, f"Script '{script_id}' not found")
+        return _detail(404, f"Script '{script_id}' not found")
     return {"status": "deleted", "id": script_id}
 
 
-@router.get("/schemes", summary="List all schemes")
-def list_schemes():
+async def handle_list_schemes(ctx: AppContext, req: HttpRequest):
     return _load_schemes()
 
 
-@router.get("/schemes/{scheme_id}", summary="Get scheme detail")
-def get_scheme(scheme_id: str):
+async def handle_get_scheme(ctx: AppContext, req: HttpRequest):
+    scheme_id = req.path_params["scheme_id"]
     schemes = _load_schemes()
     scheme = next((s for s in schemes if s["id"] == scheme_id), None)
     if not scheme:
-        raise HTTPException(404, f"Scheme '{scheme_id}' not found")
+        return _detail(404, f"Scheme '{scheme_id}' not found")
     return scheme
 
 
-@router.post("/schemes", summary="Create a scheme")
-def create_scheme(data: dict):
-    if "id" not in data or "name" not in data:
-        raise HTTPException(400, "Scheme must have 'id' and 'name'")
+async def handle_create_scheme(ctx: AppContext, req: HttpRequest):
+    data = req.json()
+    if not isinstance(data, dict) or "id" not in data or "name" not in data:
+        return _detail(400, "Scheme must have 'id' and 'name'")
     _save_scheme(data)
     return {"status": "ok", "id": data["id"]}
 
 
-@router.put("/schemes/{scheme_id}", summary="Update a scheme")
-def update_scheme(scheme_id: str, data: dict):
+async def handle_update_scheme(ctx: AppContext, req: HttpRequest):
+    scheme_id = req.path_params["scheme_id"]
     if not _delete_scheme(scheme_id):
-        raise HTTPException(404, f"Scheme '{scheme_id}' not found")
+        return _detail(404, f"Scheme '{scheme_id}' not found")
+    data = req.json()
+    if not isinstance(data, dict):
+        return _detail(400, "Scheme payload must be an object")
     data["id"] = scheme_id
     _save_scheme(data)
     return {"status": "updated", "id": scheme_id}
 
 
-@router.delete("/schemes/{scheme_id}", summary="Delete a scheme")
-def delete_scheme_endpoint(scheme_id: str):
+async def handle_delete_scheme(ctx: AppContext, req: HttpRequest):
+    scheme_id = req.path_params["scheme_id"]
     if not _delete_scheme(scheme_id):
-        raise HTTPException(404, f"Scheme '{scheme_id}' not found")
+        return _detail(404, f"Scheme '{scheme_id}' not found")
     return {"status": "deleted", "id": scheme_id}
 
 
-@router.post("/execute", summary="Execute a script or scheme (SSE stream)")
-async def execute(body: ExecuteRequest):
+async def handle_execute(ctx: AppContext, req: HttpRequest):
+    try:
+        body = ExecuteRequest(**req.json())
+    except (ValidationError, TypeError) as exc:
+        return _detail(422, f"Invalid execute payload: {exc}")
     if bool(body.script_id) == bool(body.scheme_id):
-        raise HTTPException(400, "Provide exactly one of: script_id or scheme_id")
-
-    from fastapi.responses import StreamingResponse
+        return _detail(400, "Provide exactly one of: script_id or scheme_id")
 
     async def event_stream():
         if body.script_id:
@@ -386,7 +421,7 @@ async def execute(body: ExecuteRequest):
 
         yield f"data: {json.dumps({'type': 'complete'})}\n\n"
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(stream=event_stream(), media_type="text/event-stream")
 
 
 # ── Initialize built-in schemes ────────────────────────────────────────
@@ -428,12 +463,46 @@ _init_builtin_schemes()
 
 
 class EnvConfigPlugin:
-    """Environment Config Plugin for QwenPaw."""
+    """Environment Config Plugin for QwenPaw 2.x (public SDK, PawApp)."""
 
-    def register(self, api):
-        """Register the plugin with QwenPaw."""
-        logger.info("Registering Env Config plugin...")
-        api.register_http_router(router, prefix="/env-config", tags=["env-config"])
+    def register(self, context: PluginContext) -> None:
+        """Register REST routes under /api/env-config via PawApp."""
+        logger.info("Registering Env Config plugin (QwenPaw 2.x PawApp)...")
+        app = PawApp("Environment Config", app_id="env-config")
+        app.route("/scripts", methods=("GET", "POST"))(
+            lambda ctx, req: (
+                handle_list_scripts(ctx, req)
+                if req.method == "GET"
+                else handle_create_script(ctx, req)
+            )
+        )
+        app.route("/scripts/{script_id}", methods=("GET", "PUT", "DELETE"))(
+            lambda ctx, req: (
+                handle_get_script(ctx, req)
+                if req.method == "GET"
+                else handle_update_script(ctx, req)
+                if req.method == "PUT"
+                else handle_delete_script(ctx, req)
+            )
+        )
+        app.route("/schemes", methods=("GET", "POST"))(
+            lambda ctx, req: (
+                handle_list_schemes(ctx, req)
+                if req.method == "GET"
+                else handle_create_scheme(ctx, req)
+            )
+        )
+        app.route("/schemes/{scheme_id}", methods=("GET", "PUT", "DELETE"))(
+            lambda ctx, req: (
+                handle_get_scheme(ctx, req)
+                if req.method == "GET"
+                else handle_update_scheme(ctx, req)
+                if req.method == "PUT"
+                else handle_delete_scheme(ctx, req)
+            )
+        )
+        app.route("/execute", methods=("POST",))(handle_execute)
+        app.register(context)
         logger.info("Env Config plugin registered at /api/env-config/")
 
 

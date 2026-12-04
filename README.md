@@ -1,6 +1,6 @@
 # Environment Config Plugin for QwenPaw
 
-一键环境配置插件 — 通过管理 shell/python 脚本和配置方案，快速配置 Docker QwenPaw 环境，可用于docker部署方式下升级后的快速恢复原来的环境。
+适用于 **QwenPaw 2.x**（`qwenpaw_version: >=2.0.0, <3.0.0`）的一键环境配置插件 — 通过管理 shell/python 脚本和配置方案，快速配置 Docker QwenPaw 环境，可用于docker部署方式下升级后的快速恢复原来的环境。
 适用场景举例：QwenPaw升级频繁，采用docker compose部署，平时的需求包括通过sshd访问QwenPaw镜像内部及进行一些国内源等，提前映射好22端口，当镜像更新后运行一下配置方案或脚本即可，有什么其他需要的可以自己新建脚本。
 
 ## 功能
@@ -49,12 +49,17 @@ API Key 会写入 runner 的 `env`（Claude/Codex）或 Qwen Code 的 `~/.qwen/s
 
 ## 快速开始
 
-### 安装
+### 安装（QwenPaw 2.x）
 
 ```bash
-# 从开发目录安装
+# 从开发目录安装（运行中的实例走热安装 API）
 cd qwenpaw-plugin-env-config
 echo "y" | qwenpaw plugin install .
+
+# 或在控制台「插件 → 上传」导入 env-config-plugin.zip
+
+# 安装前静态校验
+qwenpaw plugin validate .
 ```
 
 ### 热重载
