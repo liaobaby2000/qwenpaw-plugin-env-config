@@ -19,7 +19,7 @@
   "min_version": "2.0.0",
   "qwenpaw_version": {
     "min": "2.0.0",
-    "max": "3.0.0"
+    "max": "2.9.0"
   },
   "sdk": {
     "version": "1.0.0",
